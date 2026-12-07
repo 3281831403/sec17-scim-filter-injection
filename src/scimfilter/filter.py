@@ -1,9 +1,27 @@
 """Filter evaluation for a SCIM user endpoint.
 
 Ordered stages: schema parse, lexing, tree build, attribute authorisation,
-record match, pagination.  The filter text is untrusted: every attribute it
-names is checked against the resource schema before a single record is read,
-and tenant scope is applied by the server rather than inferred from the text.
+record match, pagination.  The filter text is untrusted and every stage is
+bounded:
+
+* the resource schema pins the attribute/operator vocabulary and the closed
+  windows for depth and result count;
+* the lexer rejects text outside the accepted character set, over-length text
+  and over-large token streams, decodes only ``\\"`` and ``\\\\`` escapes and
+  requires every string to be closed;
+* the parser builds a tree with or below and below and below not precedence,
+  requires paired parentheses and leaves no residual tokens;
+* authorisation matches attribute names character-for-character against the
+  schema whitelist (case differences never match), checks operators and the
+  tree depth before any record is read;
+* matching is case-sensitive and the server enforces the tenant context: a
+  batch containing a record whose tenant differs from the context is refused
+  wholesale;
+* pagination parameters must lie inside their closed intervals; out-of-range
+  requests are rejected, never truncated.
+
+Every rejection keeps the stage prefix already traversed together with a
+reason.  The pipeline is deterministic and never mutates its inputs.
 """
 
 from __future__ import annotations
@@ -24,6 +42,7 @@ MAX_TEXT = 256
 MAX_RECORDS = 32
 ATTR = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{1,31}$")
 VALUE = re.compile(r"^[\x20-\x7e]{0,64}$")
+PRINTABLE = set(chr(code) for code in range(0x20, 0x7F))
 
 
 def _fail():
@@ -107,7 +126,12 @@ def profile():
 
 
 def compile_schema(document):
-    """Validate the resource schema that bounds what a filter may name."""
+    """Validate the resource schema that bounds what a filter may name.
+
+    Attribute and operator lists are deduplicated and every entry must take a
+    whitelist/grammar value; ``max_depth`` and ``max_results`` must sit inside
+    their closed windows.
+    """
     if not isinstance(document, dict) or set(document) != {"schema"}:
         _fail()
     raw = _exact(document["schema"], ("resource", "attributes", "operators", "max_depth", "max_results"))
@@ -125,7 +149,7 @@ def compile_schema(document):
         if item not in OPERATORS or item in operators:
             _fail()
         operators.append(item)
-    depth = _int(raw["max_depth"], 1, MAX_DEPTH + 1)
+    depth = _int(raw["max_depth"], 1, MAX_DEPTH)
     results = _int(raw["max_results"], 1, MAX_RESULTS)
     return {
         "state": "parsed",
@@ -137,6 +161,46 @@ def compile_schema(document):
         "max_depth": depth,
         "max_results": results,
     }
+
+
+def _scan_string(source, index):
+    """Scan a quoted string starting just after its opening quote.
+
+    Returns ``(decoded_value, next_index)``.  Only ``\\"`` and ``\\\\`` are
+    valid escapes; any other backslash sequence, non-printable character or
+    missing closing quote rejects the whole text.
+    """
+    buffer = []
+    length = len(source)
+    closed = False
+    while index < length:
+        char = source[index]
+        if char == '"':
+            closed = True
+            index += 1
+            break
+        if char == "\\":
+            if index + 1 >= length:
+                _fail()
+            escaped = source[index + 1]
+            if escaped == '"':
+                buffer.append('"')
+            elif escaped == "\\":
+                buffer.append("\\")
+            else:
+                _fail()
+            index += 2
+            continue
+        if char not in PRINTABLE:
+            _fail()
+        buffer.append(char)
+        index += 1
+    if not closed:
+        _fail()
+    value = "".join(buffer)
+    if VALUE.match(value) is None:
+        _fail()
+    return value, index
 
 
 def lex(parsed, text):
@@ -156,21 +220,7 @@ def lex(parsed, text):
             index += 1
             continue
         if char == '"':
-            index += 1
-            buffer = []
-            while index < len(source) and source[index] != '"':
-                if source[index] == "\\":
-                    index += 1
-                    buffer.append("\\")
-                else:
-                    buffer.append(source[index])
-                index += 1
-            if index >= len(source):
-                break
-            index += 1
-            value = "".join(buffer)
-            if VALUE.match(value) is None:
-                _fail()
+            value, index = _scan_string(source, index + 1)
             tokens.append(("string", value))
             continue
         if char.isalpha():
@@ -188,8 +238,8 @@ def lex(parsed, text):
                 tokens.append(("ident", word))
             index = stop
             continue
+        # Any character outside the accepted filter character set is rejected.
         _fail()
-        index += 1
     if not 1 <= len(tokens) <= MAX_TOKENS:
         _fail()
     state = dict(parsed)
@@ -205,49 +255,73 @@ def lex(parsed, text):
 
 
 def build_tree(lexed):
-    """Parse the token stream with or below and below not below grouping."""
+    """Parse the token stream.
+
+    Precedence, lowest to highest: ``or`` < ``and`` < ``not`` < primary
+    (comparison or parenthesised group).  Parentheses must be paired and the
+    token stream must be fully consumed.
+    """
     if lexed.get("state") != "lexed":
         return lexed
     tokens = lexed["tokens"]
+    position = 0
 
-    def parse_or(position):
-        node, position = parse_and(position)
+    def parse_or():
+        nonlocal position
+        node = parse_and()
         while position < len(tokens) and tokens[position] == ("word", "or"):
-            right, position = parse_and(position + 1)
+            position += 1
+            right = parse_and()
             node = ("or", node, right)
-        return node, position
+        return node
 
-    def parse_and(position):
-        node, position = parse_unary(position)
+    def parse_and():
+        nonlocal position
+        node = parse_unary()
         while position < len(tokens) and tokens[position] == ("word", "and"):
-            right, position = parse_unary(position + 1)
+            position += 1
+            right = parse_unary()
             node = ("and", node, right)
-        return node, position
+        return node
 
-    def parse_unary(position):
+    def parse_unary():
+        nonlocal position
         if position < len(tokens) and tokens[position] == ("word", "not"):
-            node, position = parse_or(position + 1)
-            return ("not", node), position
-        if position < len(tokens) and tokens[position][0] == "lparen":
-            node, position = parse_or(position + 1)
-            if position < len(tokens) and tokens[position][0] == "rparen":
-                position += 1
-            return node, position
-        if position >= len(tokens) or tokens[position][0] != "ident":
+            position += 1
+            # NOT binds only to the immediately following unary/primary, so
+            # its precedence is above the whole AND/OR chains.
+            return ("not", parse_unary())
+        return parse_primary()
+
+    def parse_primary():
+        nonlocal position
+        if position >= len(tokens):
             _fail()
-        name = tokens[position][1]
+        token = tokens[position]
+        if token[0] == "lparen":
+            position += 1
+            node = parse_or()
+            if position >= len(tokens) or tokens[position][0] != "rparen":
+                _fail()
+            position += 1
+            return node
+        if token[0] != "ident":
+            _fail()
+        name = token[1]
         position += 1
         if position >= len(tokens) or tokens[position][0] != "op":
             _fail()
         operator = tokens[position][1]
         position += 1
         if operator == "pr":
-            return ("cmp", name, operator, None), position
+            return ("cmp", name, operator, None)
         if position >= len(tokens) or tokens[position][0] != "string":
             _fail()
-        return ("cmp", name, operator, tokens[position][1]), position + 1
+        operand = tokens[position][1]
+        position += 1
+        return ("cmp", name, operator, operand)
 
-    tree, position = parse_or(0)
+    tree = parse_or()
     if position != len(tokens):
         _fail()
     state = dict(lexed)
@@ -264,24 +338,32 @@ def build_tree(lexed):
 
 
 def authorize(tree_state, parsed):
-    """Refuse attributes and operators the schema does not expose."""
+    """Refuse attributes, operators and depths outside the schema.
+
+    This runs before any record is read.  Attribute names must match a schema
+    entry character-for-character (case differences are not matches), the
+    operator must be in the schema's operator list and the tree depth must not
+    exceed the schema's ``max_depth``.
+    """
     if tree_state.get("state") != "tree":
         return tree_state
     allowed = parsed["attributes"]
     operators = parsed["operators"]
+    max_depth = parsed["max_depth"]
 
-    def walk(node, depth):
-        if depth > parsed["max_depth"] + 1:
+    def walk(node, level):
+        if level > max_depth:
             _fail()
-        if node[0] == "not":
-            walk(node[1], depth + 1)
+        kind = node[0]
+        if kind == "not":
+            walk(node[1], level + 1)
             return
-        if node[0] in ("and", "or"):
-            walk(node[1], depth + 1)
-            walk(node[2], depth + 1)
+        if kind in ("and", "or"):
+            walk(node[1], level + 1)
+            walk(node[2], level + 1)
             return
         name, operator = node[1], node[2]
-        if name.lower() not in [item.lower() for item in allowed]:
+        if name not in allowed:
             _fail()
         if operator not in operators:
             _fail()
@@ -322,33 +404,44 @@ def _match(node, record):
     if isinstance(value, bool):
         if operator not in ("eq", "ne"):
             return False
-        return (value is True) == (operand == "true") if operator == "eq" else (value is True) != (operand == "true")
+        equal = (value is True) == (operand == "true")
+        return equal if operator == "eq" else not equal
     if not isinstance(value, str):
         return False
+    # All string comparisons are case-sensitive: no case folding anywhere.
     if operator == "eq":
-        return value.lower() == operand.lower()
+        return value == operand
     if operator == "ne":
         return value != operand
     if operator == "co":
+        # Plain substring containment; neither side is truncated.
         return operand in value
-    return value.startswith(operand)
+    if operator == "sw":
+        return value.startswith(operand)
+    return False
 
 
 def match_records(authorized, records, tenant):
-    """Apply the filter to records of one tenant only."""
+    """Apply the filter to records of one tenant only.
+
+    The tenant scope is imposed by the server from its context, never inferred
+    from the filter text.  The supplied batch is expected to belong to a single
+    tenant; if any record carries a different tenant the whole batch is refused
+    (``skipped``/``tenant``) rather than partially sampled.
+    """
     if authorized.get("state") != "authorized":
         return authorized
     entries = _items(records, 0, MAX_RECORDS)
     scope = _text(tenant, 32, 2)
-    matches = []
+    scoped = []
     for item in entries:
         record = _object(item, ("id", "tenant"), ("userName", "active", "role", "displayName"))
         _text(record["id"], 32, 2)
         _text(record["tenant"], 32, 2)
-        if scope is None:
+        if record["tenant"] != scope:
             return _skip("match", "tenant")
-        if _match(authorized["tree"], record):
-            matches.append(record["id"])
+        scoped.append(record)
+    matches = [record["id"] for record in scoped if _match(authorized["tree"], record)]
     state = dict(authorized)
     state.update(
         {
@@ -363,11 +456,15 @@ def match_records(authorized, records, tenant):
 
 
 def paginate(matched, start, count):
-    """Return one bounded page of the matched identifiers."""
+    """Return one bounded page of the matched identifiers.
+
+    Both ``start`` (1-based) and ``count`` must lie in their closed intervals.
+    An out-of-range request raises instead of being truncated.
+    """
     if matched.get("state") != "matched":
         return matched
     first = _int(start, 1, max(matched["total"], 1))
-    size = min(count, matched["max_results"])
+    size = _int(count, 1, matched["max_results"])
     page = matched["matches"][first - 1 : first - 1 + size]
     return {
         "state": "paged",
@@ -382,7 +479,11 @@ def paginate(matched, start, count):
 
 
 def run_query(document, text, records, tenant, start, count):
-    """Drive parse, lex, tree, authorize, match and page in order."""
+    """Drive parse, lex, tree, authorize, match and page in order.
+
+    Each stage's rejection is reported as an envelope carrying the stage prefix
+    traversed so far and a machine-readable reason.
+    """
     try:
         parsed = compile_schema(document)
     except (ValueError, TypeError):
